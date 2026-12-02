@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: 2026 KDE Connect contributors
+# SPDX-License-Identifier: CC0-1.0
+#
+# Build KDE Connect for Windows from this fork with KDE Craft (MSVC 2022),
+# producing the NSIS installer as an artifact. This is a fork-only workflow to
+# test the virtualmonitor Windows viewer; upstream uses invent.kde.org CI.
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  craft:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Bootstrap Craft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone --depth 1 https://invent.kde.org/packaging/craft.git C:\CraftRoot\craft
+          New-Item -ItemType Directory -Force C:\CraftRoot\etc | Out-Null
+          $ini = Get-Content C:\CraftRoot\craft\CraftSettings.ini.template -Raw
+          $ini = $ini -replace 'ABI = windows-cl-msvc2019-x86_64', 'ABI = windows-cl-msvc2022-x86_64'
+          $ini = $ini -replace '(?m)^#CraftRoot =.*$', 'CraftRoot = C:\CraftRoot'
+          Set-Content -Path C:\CraftRoot\etc\CraftSettings.ini -Value $ini
+          Get-Content C:\CraftRoot\etc\CraftSettings.ini | Select-String "ABI|CraftRoot ="
+
+      - name: Install KDE Connect dependencies (Qt 6, KF6)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CraftRoot = "C:\CraftRoot\craft"
+          $setup = & python C:\CraftRoot\craft\bin\CraftSetupHelper.py --setup --format=json | ConvertFrom-Json
+          foreach ($p in $setup.PSObject.Properties) { Set-Item -Force "ENV:\$($p.Name)" "$($p.Value)" }
+          python C:\CraftRoot\craft\bin\craft.py --add-blueprint-repository https://invent.kde.org/packaging/craft-blueprints-kde.git
+          python C:\CraftRoot\craft\bin\craft.py --install-deps kdeconnect-kde
+          if ($LASTEXITCODE -ne 0) { throw "install-deps failed" }
+
+      - name: Build this fork
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CraftRoot = "C:\CraftRoot\craft"
+          $setup = & python C:\CraftRoot\craft\bin\CraftSetupHelper.py --setup --format=json | ConvertFrom-Json
+          foreach ($p in $setup.PSObject.Properties) { Set-Item -Force "ENV:\$($p.Name)" "$($p.Value)" }
+          $craft = "C:\CraftRoot\craft\bin\craft.py"
+          python $craft --fetch kdeconnect-kde
+          python $craft --unpack kdeconnect-kde
+          $work = Get-ChildItem C:\CraftRoot\build\kde\applications\kdeconnect-kde\work -Directory |
+                  Where-Object { $_.Name -like "kdeconnect-kde-*" } | Select-Object -First 1
+          if (-not $work) { throw "no unpacked source dir" }
+          Remove-Item -Recurse -Force $work.FullName
+          New-Item -ItemType Directory -Force $work.FullName | Out-Null
+          # our checkout is the source to build
+          Push-Location $env:GITHUB_WORKSPACE
+          git archive --format=tar HEAD | tar -x -C $work.FullName
+          Pop-Location
+          Remove-Item "$($work.FullName)\.craft.ini" -ErrorAction SilentlyContinue
+          Write-Host "source:" (Get-Content "$($work.FullName)\CMakeLists.txt" | Select-String "RELEASE_SERVICE_VERSION_MAJOR")
+          python $craft --compile kdeconnect-kde
+          if ($LASTEXITCODE -ne 0) { throw "compile failed" }
+          python $craft --install kdeconnect-kde
+          if ($LASTEXITCODE -ne 0) { throw "install failed" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CraftRoot = "C:\CraftRoot\craft"
+          $setup = & python C:\CraftRoot\craft\bin\CraftSetupHelper.py --setup --format=json | ConvertFrom-Json
+          foreach ($p in $setup.PSObject.Properties) { Set-Item -Force "ENV:\$($p.Name)" "$($p.Value)" }
+          python C:\CraftRoot\craft\bin\craft.py --package kdeconnect-kde
+          if ($LASTEXITCODE -ne 0) { Write-Warning "packaging failed; the installed tree is still usable" }
+          if (Test-Path C:\CraftRoot\artifacts) {
+            Get-ChildItem -Recurse C:\CraftRoot\artifacts | Select-Object -First 20 FullName
+          }
+
+      - name: Show what was built
+        shell: pwsh
+        run: |
+          Write-Host "=== executables ==="
+          Get-ChildItem C:\CraftRoot\bin -Filter "kdeconnect*" | Select-Object Name, Length
+          Write-Host "=== virtualmonitor plugin ==="
+          Get-ChildItem C:\CraftRoot\plugins\kdeconnect -Filter "*virtualmonitor*" | Select-Object Name, Length
+          $plugin = "C:\CraftRoot\plugins\kdeconnect\kdeconnect_virtualmonitor.dll"
+          if (Test-Path $plugin) {
+            $bytes = [System.IO.File]::ReadAllBytes($plugin)
+            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+            Write-Host ("plugin mentions mstsc:      " + $text.Contains("mstsc"))
+            Write-Host ("plugin mentions TERMSRV:    " + $text.Contains("TERMSRV"))
+            Write-Host ("plugin mentions cert_sha1:  " + $text.Contains("cert_sha1"))
+          } else { Write-Warning "kdeconnect_virtualmonitor.dll missing" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kdeconnect-windows
+          if-no-files-found: warn
+          path: |
+            C:\CraftRoot\artifacts\**
+            C:\CraftRoot\bin\kdeconnect*.exe
+            C:\CraftRoot\plugins\kdeconnect\kdeconnect_virtualmonitor.dll
