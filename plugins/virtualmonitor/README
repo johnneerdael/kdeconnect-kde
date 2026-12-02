@@ -1,7 +1,118 @@
-This plugin will allow users to use other kde connect devices as external displays.
+This plugin allows using another KDE Connect device as an extra display.
 
-It will use krfb-virtualmonitor to create it and feed the information and also request an URL to be opened on the other device that should be rendering the contents.
+On Linux the local device runs krdpserver: it creates a virtual display, serves it over
+RDP, and tells the paired device how to connect. On macOS the local device runs the
+bundled kdeconnect-virtualmonitor-helper (see below), which does the same with a
+CGVirtualDisplay. On Windows the paired device is the viewer and is launched with
+mstsc.exe.
 
-Upon connection, we'll be notifying under kdeconnect.virtualmonitor about our "resolutions, which include objects with a "resolution" and a "scale". These will provide the information necessary to issue a remote feed.
+Upon connection, we notify under kdeconnect.virtualmonitor with our "resolutions",
+which include objects with a "resolution" and a "scale". These provide the information
+necessary to issue a remote feed.
 
-When a virtual monitor is requested, kdeconnect.virtualmonitor.request will include a "url" field that contains all information necessary to connect to the created feed. The remote client needs to support this url type.
+When a virtual monitor is requested, kdeconnect.virtualmonitor.request includes the
+connection details. The remote client needs to support them:
+
+  protocol   "rdp"
+  username   the fixed user name "user"
+  password   a random one-time password, valid for this session only
+  port       the TCP port the server listens on
+  cert_sha1  optional: SHA-1 of the server's DER certificate (40 hex digits)
+
+cert_sha1 is additive and optional. Peers that do not know it ignore it. Windows uses it
+to pre-trust the server certificate for mstsc (HKCU\Software\Microsoft\Terminal Server
+Client\Servers\<host>\CertHash), so the first connection shows no certificate warning.
+
+macOS: the kdeconnect-virtualmonitor-helper
+
+The helper is a separate executable (a fork of macos-rdp-server) installed inside
+KDE Connect.app/Contents/MacOS/. The plugin only depends on its command line and its
+stdout, so the helper can be updated on its own:
+
+  kdeconnect-virtualmonitor-helper --kdeconnect \
+      --virtual-monitor 2560x1440@1.5 --username user --password-stdin \
+      --port 5901 --allow-address 192.168.1.20 [--connect-timeout 60]
+
+The password is written to stdin, never to argv. The helper prints one status line per
+event on stdout and exits when the session ends:
+
+  READY port=5901 cert_sha1=0123456789ABCDEF0123456789ABCDEF01234567
+  CONNECTED address=192.168.1.20 width=2560 height=1440 scale=150
+  ENDED reason=client_disconnect|signal|timeout|auth_failed|error
+  ERROR code=<exit code> message=<free text>
+
+The plugin sends kdeconnect.virtualmonitor.request only after READY, so the peer never
+races the listener. It also runs the helper with --check-permissions first; without
+Screen Recording and Accessibility it starts the helper with --request-permissions and
+shows a message instead of serving a black screen.
+
+Exit codes:
+
+  0  session ended (client disconnected, or SIGTERM)  -> clear active
+  1  port already in use                              -> retried with the next port (max 5)
+  2  Screen Recording or Accessibility missing        -> request permissions
+  3  invalid arguments
+  4  the other device did not connect in time
+  5  CGVirtualDisplay unavailable / creation failed
+  6  three failed authentication attempts
+
+Windows: the viewer
+
+The plugin launches mstsc.exe with a temporary .rdp file (full screen, no audio, no
+clipboard, drive or printer redirection, no auto-reconnect) and stores a session-only
+generic credential TERMSRV/<host> with CredWriteW. mstsc cannot take a password on its
+command line, and it registers no rdp: URL scheme, so neither openUrl() nor command line
+passwords work there. The credential and the .rdp file are removed when mstsc exits.
+
+This plugin requires the krdp package on the local device on Linux, and the helper on
+macOS.
+
+Building the Windows viewer
+
+KDE Connect for Windows is built with Craft, which provides Qt 6, KF6 and MSVC in one
+prefix. Any recent Visual Studio 2022 with the "Desktop development with C++" workload
+works; the rest comes from Craft.
+
+  # 1. Bootstrap Craft (PowerShell, once)
+  git clone https://invent.kde.org/packaging/craftmaster.git C:\CraftSrc
+  python C:\CraftSrc\craftmaster.py --install-dir C:\CraftRoot
+
+  # 2. Enter the Craft environment (every new shell)
+  C:\CraftRoot\craft\craftenv.ps1
+
+  # 3. Build this fork, with its dependencies
+  craft --install-deps kdeconnect-kde
+  craft kdeconnect-kde
+
+The plugin target is kdeconnect_virtualmonitor; to rebuild only it after an edit:
+
+  craft --package kdeconnect-kde
+  cd C:\CraftRoot\build\kde\applications\kdeconnect-kde\work\build
+  cmake --build . --target kdeconnect_virtualmonitor
+
+The Windows-only pieces are in virtualmonitorwin32.cpp (Qt-free: CredWriteW /
+CredDeleteW and the mstsc CertHash registry value) and the Q_OS_WIN blocks of
+virtualmonitorplugin.cpp (mstsc launch, temporary .rdp file, credential lifetime).
+Both are compiled by KDE's Windows CI jobs (windows-qt6 and craft-windows-x86-64-qt6,
+see .gitlab-ci.yml), so a broken Windows build shows up without a local machine.
+
+Without Craft, a manual CMake build works if Qt 6 and the KF6 modules in
+CMakeLists.txt (CoreAddons, Config, I18n, KIO, Notifications, ...) are on
+CMAKE_PREFIX_PATH:
+
+  cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+        -DCMAKE_PREFIX_PATH="C:\Qt\6.9.0\msvc2022_64;C:\KF6"
+  cmake --build build --config Release --target kdeconnect_virtualmonitor
+
+Checking the viewer by hand (Windows 11). Click "Use device as an external monitor" in
+KDE Connect, then:
+
+  - mstsc opens full screen on the primary monitor with no credential prompt;
+  - while it is connected, cmdkey /list | findstr TERMSRV shows TERMSRV/<mac-ip>;
+  - after closing mstsc the cmdkey entry is gone and %TEMP% has no leftover
+    kdeconnect-*.rdp file;
+  - the Mac's own screen is unchanged, and a second client is refused.
+
+If mstsc shows a certificate warning, the peer sent no usable cert_sha1; if it asks for a
+password, the credential could not be written (check the plugin log for "could not store
+the one-time credential").
