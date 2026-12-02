@@ -69,32 +69,31 @@ macOS.
 
 Building the Windows viewer
 
-KDE Connect for Windows is built with Craft, which provides Qt 6, KF6 and MSVC in one
-prefix. Any recent Visual Studio 2022 with the "Desktop development with C++" workload
-works; the rest comes from Craft.
+KDE Connect for Windows is built with Craft. Do the one-time Craft setup from
+https://community.kde.org/Craft: it clones Craft into <CraftRoot>\craft and keeps its
+configuration in <CraftRoot>\etc\CraftSettings.ini, where the ABI is e.g.
+windows-cl-msvc2022-x86_64. Then, from a Craft shell (craftenv.ps1):
 
-  # 1. Bootstrap Craft (PowerShell, once)
-  git clone https://invent.kde.org/packaging/craftmaster.git C:\CraftSrc
-  python C:\CraftSrc\craftmaster.py --install-dir C:\CraftRoot
-
-  # 2. Enter the Craft environment (every new shell)
-  C:\CraftRoot\craft\craftenv.ps1
-
-  # 3. Build this fork, with its dependencies
+  craft --add-blueprint-repository https://invent.kde.org/packaging/craft-blueprints-kde.git
   craft --install-deps kdeconnect-kde
   craft kdeconnect-kde
 
-The plugin target is kdeconnect_virtualmonitor; to rebuild only it after an edit:
+The app runs as <CraftRoot>\bin\kdeconnect-app.exe (or "craft --run kdeconnect-app").
 
-  craft --package kdeconnect-kde
-  cd C:\CraftRoot\build\kde\applications\kdeconnect-kde\work\build
-  cmake --build . --target kdeconnect_virtualmonitor
+To build this fork instead of invent.kde.org, fetch the blueprint's checkout first, point
+it at the fork and compile:
 
-The Windows-only pieces are in virtualmonitorwin32.cpp (Qt-free: CredWriteW /
-CredDeleteW and the mstsc CertHash registry value) and the Q_OS_WIN blocks of
-virtualmonitorplugin.cpp (mstsc launch, temporary .rdp file, credential lifetime).
-Both are compiled by KDE's Windows CI jobs (windows-qt6 and craft-windows-x86-64-qt6,
-see .gitlab-ci.yml), so a broken Windows build shows up without a local machine.
+  craft --fetch kdeconnect-kde
+  cd C:\CraftRoot\build\kde\applications\kdeconnect-kde\work\kdeconnect-kde-*
+  git remote add fork https://github.com/johnneerdael/kdeconnect-kde.git
+  git fetch fork master
+  git checkout fork/master
+  craft --compile --install kdeconnect-kde
+
+After an edit, "craft --compile --install kdeconnect-kde" rebuilds just what changed; the
+plugin target is kdeconnect_virtualmonitor. KDE's own Windows CI jobs (windows-qt6 and
+craft-windows-x86-64-qt6 in .gitlab-ci.yml) build the same code, so a broken Windows
+build shows up without a local machine.
 
 Without Craft, a manual CMake build works if Qt 6 and the KF6 modules in
 CMakeLists.txt (CoreAddons, Config, I18n, KIO, Notifications, ...) are on
@@ -103,6 +102,10 @@ CMAKE_PREFIX_PATH:
   cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
         -DCMAKE_PREFIX_PATH="C:\Qt\6.9.0\msvc2022_64;C:\KF6"
   cmake --build build --config Release --target kdeconnect_virtualmonitor
+
+The Windows-only code is virtualmonitorwin32.cpp (Qt-free: CredWriteW / CredDeleteW and
+the mstsc CertHash registry value) plus the Q_OS_WIN blocks of virtualmonitorplugin.cpp
+(mstsc launch, temporary .rdp file, credential lifetime).
 
 Checking the viewer by hand (Windows 11). Click "Use device as an external monitor" in
 KDE Connect, then:
